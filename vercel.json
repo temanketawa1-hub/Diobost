@@ -1,5 +1,5 @@
 {
-  "buildCommand": "echo backend-only",
+  "outputDirectory": "public",
   "functions": {
     "api/[...all].ts": { "maxDuration": 60 }
   },
