@@ -1,9 +1,15 @@
 {
+  "buildCommand": "true",
   "outputDirectory": "public",
   "functions": {
-    "api/[...all].ts": { "maxDuration": 60 }
+    "api/[...all].ts": {
+      "maxDuration": 60
+    }
   },
   "rewrites": [
-    { "source": "/r/:slug", "destination": "/api/r?slug=:slug" }
+    {
+      "source": "/r/:slug",
+      "destination": "/api/r?slug=:slug"
+    }
   ]
 }
