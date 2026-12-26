@@ -148,14 +148,91 @@ export function buildDefaultChannels(): ChannelDefinition[] {
   ];
 }
 
+export interface RemoteStore {
+  url: string;   // SUPABASE_URL
+  key: string;   // SUPABASE_SERVICE_ROLE_KEY (hanya di server)
+}
+
+const REMOTE_TABLE = 'aue_state';
+const REMOTE_ROW = 'main';
+
+function remoteHeaders(remote: RemoteStore): Record<string, string> {
+  return { apikey: remote.key, Authorization: 'Bearer ' + remote.key, 'Content-Type': 'application/json' };
+}
+
+function freshDatabase(): DatabaseSchema {
+  return {
+    version: 1,
+    campaigns: [],
+    channels: buildDefaultChannels(),
+    jobs: [],
+    clicks: [],
+    logs: [
+      {
+        id: uuidv4(),
+        campaignId: null,
+        level: 'info',
+        category: 'system',
+        message: 'Auto Reach Engine database initialized. All integrations reflect live environment status.',
+        timestamp: new Date().toISOString(),
+      },
+    ],
+    settings: {
+      schedulerIntervalMs: Number(process.env.SCHEDULER_INTERVAL_MS || 15000),
+      workerIntervalMs: Number(process.env.QUEUE_WORKER_INTERVAL_MS || 5000),
+      maxPostsPerChannelPerDay: Number(process.env.MAX_POSTS_PER_CHANNEL_PER_DAY || 3),
+      minClickIntervalSeconds: Number(process.env.MIN_CLICK_INTERVAL_SECONDS || 10),
+      autoPauseUnderperforming: true,
+      strictInvalidTrafficFilter: true,
+      updatedAt: new Date().toISOString(),
+    },
+  };
+}
+
 export class AutoReachDatabase {
   private filePath: string;
+  private remote: RemoteStore | null;
+  private dirty = false;
   private data: DatabaseSchema;
 
-  constructor(customPath?: string) {
-    this.filePath = customPath || process.env.DATABASE_PATH || DEFAULT_DB_PATH;
-    this.data = this.load();
+  // customPath: mode file (lokal dan tes). remote: mode Supabase (Vercel), data dimuat dari openRemote().
+  constructor(customPath?: string, remote?: RemoteStore | null, initial?: DatabaseSchema) {
+    this.remote = remote || null;
+    this.filePath = this.remote ? '' : customPath || process.env.DATABASE_PATH || DEFAULT_DB_PATH;
+    if (initial) {
+      this.data = initial;
+    } else if (this.remote) {
+      this.data = freshDatabase();
+      this.dirty = true;
+    } else {
+      this.data = this.load();
+    }
     this.syncChannelConnectionStatuses();
+  }
+
+  // Muat status terakhir dari Supabase. Kalau belum ada, mulai dari database kosong.
+  public static async openRemote(remote: RemoteStore): Promise<AutoReachDatabase> {
+    const r = await fetch(remote.url + '/rest/v1/' + REMOTE_TABLE + '?select=data&id=eq.' + REMOTE_ROW, { headers: remoteHeaders(remote) });
+    if (!r.ok) throw new Error('Database baca: ' + r.status);
+    const rows = (await r.json()) as Array<{ data: DatabaseSchema }>;
+    const data = rows[0] ? rows[0].data : undefined;
+    const valid = !!data && Array.isArray(data.campaigns) && Array.isArray(data.jobs);
+    return new AutoReachDatabase(undefined, remote, valid ? data : undefined);
+  }
+
+  // Simpan perubahan ke Supabase. Dipanggil di akhir setiap permintaan (mode Vercel).
+  public async flush(): Promise<void> {
+    if (!this.remote || !this.dirty) return;
+    this.dirty = false;
+    const r = await fetch(this.remote.url + '/rest/v1/' + REMOTE_TABLE + '?on_conflict=id', {
+      method: 'POST',
+      headers: { ...remoteHeaders(this.remote), Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify([{ id: REMOTE_ROW, data: this.data, updated_at: new Date().toISOString() }]),
+    });
+    if (!r.ok) {
+      this.dirty = true;
+      throw new Error('Database simpan: ' + r.status);
+    }
   }
 
   private load(): DatabaseSchema {
@@ -176,37 +253,16 @@ export class AutoReachDatabase {
       }
     }
 
-    const fresh: DatabaseSchema = {
-      version: 1,
-      campaigns: [],
-      channels: buildDefaultChannels(),
-      jobs: [],
-      clicks: [],
-      logs: [
-        {
-          id: uuidv4(),
-          campaignId: null,
-          level: 'info',
-          category: 'system',
-          message: 'Auto Reach Engine database initialized. All integrations reflect live environment status.',
-          timestamp: new Date().toISOString(),
-        },
-      ],
-      settings: {
-        schedulerIntervalMs: Number(process.env.SCHEDULER_INTERVAL_MS || 15000),
-        workerIntervalMs: Number(process.env.QUEUE_WORKER_INTERVAL_MS || 5000),
-        maxPostsPerChannelPerDay: Number(process.env.MAX_POSTS_PER_CHANNEL_PER_DAY || 3),
-        minClickIntervalSeconds: Number(process.env.MIN_CLICK_INTERVAL_SECONDS || 10),
-        autoPauseUnderperforming: true,
-        strictInvalidTrafficFilter: true,
-        updatedAt: new Date().toISOString(),
-      },
-    };
+    const fresh = freshDatabase();
     this.persist(fresh);
     return fresh;
   }
 
   private persist(next: DatabaseSchema = this.data): void {
+    if (this.remote) {
+      this.dirty = true; // disimpan di flush()
+      return;
+    }
     const dir = path.dirname(this.filePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });

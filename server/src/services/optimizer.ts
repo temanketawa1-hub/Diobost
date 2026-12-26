@@ -111,7 +111,7 @@ export function optimizeCampaignStrategy(
       ? campaign.actualTikTokViews
       : totalVerified;
 
-  let nextStatus = campaign.status;
+  let nextStatus: Campaign['status'] = campaign.status;
   if (progressValue >= campaign.targetViews) {
     nextStatus = 'completed';
     db.addLog({

@@ -1,0 +1,9 @@
+{
+  "buildCommand": "echo backend-only",
+  "functions": {
+    "api/[...all].ts": { "maxDuration": 60 }
+  },
+  "rewrites": [
+    { "source": "/r/:slug", "destination": "/api/r?slug=:slug" }
+  ]
+}

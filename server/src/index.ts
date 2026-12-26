@@ -4,7 +4,7 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { v4 as uuidv4 } from 'uuid';
-import { AutoReachDatabase } from './db';
+import { AutoReachDatabase, RemoteStore } from './db';
 import { AutomationScheduler } from './services/scheduler';
 import { createApiRouter } from './routes/api';
 import { validateIncomingClick } from './services/trafficGuard';
@@ -14,9 +14,8 @@ dotenv.config();
 
 const PORT = Number(process.env.PORT || 4000);
 
-export function createApp(dbPath?: string) {
-  const db = new AutoReachDatabase(dbPath);
-  const scheduler = new AutomationScheduler(db);
+// Bagian aplikasi yang sama untuk lokal (server Node) dan Vercel (fungsi serverless).
+export function buildApp(db: AutoReachDatabase, scheduler: AutomationScheduler) {
   const app = express();
 
   app.use(cors());
@@ -78,9 +77,21 @@ export function createApp(dbPath?: string) {
     res.redirect(302, targetUrl.toString());
   });
 
+  // Pemicu berkala dari luar (pg_cron di Supabase, lihat supabase/aue_v1.sql). Wajib pakai CRON_SECRET.
+  app.post('/api/cron', async (req, res) => {
+    const secret = process.env.CRON_SECRET || '';
+    if (!secret || req.headers.authorization !== 'Bearer ' + secret) {
+      res.status(401).json({ error: 'Tidak berwenang' });
+      return;
+    }
+    const processed = await scheduler.runQueueTick();
+    await scheduler.runOptimizationTick();
+    res.json({ ok: true, processed, at: new Date().toISOString() });
+  });
+
   app.use('/api', createApiRouter(db, scheduler));
 
-  // Serve built React frontend in production
+  // Frontend React (hanya kalau folder build-nya ada, misalnya saat jalan lokal)
   const clientDist = path.resolve(__dirname, '../../client/dist');
   if (fs.existsSync(clientDist)) {
     app.use(express.static(clientDist));
@@ -93,7 +104,39 @@ export function createApp(dbPath?: string) {
     });
   }
 
-  return { app, db, scheduler };
+  return app;
+}
+
+// Mode lokal dan tes: database di file JSON.
+export function createApp(dbPath?: string) {
+  const db = new AutoReachDatabase(dbPath);
+  const scheduler = new AutomationScheduler(db);
+  return { app: buildApp(db, scheduler), db, scheduler };
+}
+
+// Mode Vercel: tiap permintaan memuat status dari Supabase, lalu menyimpannya lagi setelah respons selesai.
+export async function handleRemote(req: any, res: any): Promise<void> {
+  const remote: RemoteStore = { url: process.env.SUPABASE_URL || '', key: process.env.SUPABASE_SERVICE_ROLE_KEY || '' };
+  if (!remote.url || !remote.key) {
+    res.statusCode = 500;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ error: 'SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY belum diisi di Vercel.' }));
+    return;
+  }
+  // Rewrite /r/:slug diteruskan sebagai /api/r?slug=... (lihat vercel.json), dikembalikan ke bentuk aslinya di sini.
+  const u = new URL(req.url || '/', 'http://localhost');
+  if (u.pathname === '/api/r') req.url = '/r/' + encodeURIComponent(u.searchParams.get('slug') || '');
+
+  const db = await AutoReachDatabase.openRemote(remote);
+  const scheduler = new AutomationScheduler(db);
+  const app = buildApp(db, scheduler);
+  const done = new Promise<void>((resolve) => {
+    res.on('finish', () => resolve());
+    res.on('close', () => resolve());
+  });
+  app(req, res);
+  await done;
+  await db.flush().catch((e: Error) => console.log('flush:', e.message));
 }
 
 if (require.main === module) {
